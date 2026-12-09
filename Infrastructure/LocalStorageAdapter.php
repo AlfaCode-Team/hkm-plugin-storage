@@ -4,8 +4,12 @@ declare(strict_types=1);
 
 namespace Plugins\Storage\Infrastructure;
 
+use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\CachePort;
+use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\ClockPort;
 use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\RangeReadableStorage;
+use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\ResumableStorage;
 use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\StoragePort;
+use Plugins\Storage\Infrastructure\Upload\UploadSessions;
 
 /**
  * Local-disk StoragePort adapter (GDA rewrite of the 0.3 Filesystem providers).
@@ -25,10 +29,28 @@ use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\StoragePort;
  * read the same way against $maxGetBytes. Directories are created 0750 (owner+
  * group only) — file-level visibility already governs read access, so a 0775
  * directory would needlessly let "other" list filenames inside it.
+ *
+ * RESUMABLE UPLOADS (ResumableStorage). Chunks are appended, in order, to ONE
+ * part file under `<root>/.resumable/<id>.part`; completeUpload() renames it onto
+ * the final path, so the object appears all at once or not at all. The session
+ * (where it is going, how much has arrived) lives in the CachePort under a
+ * sliding TTL, so an abandoned upload expires. The part file does NOT expire by
+ * itself — nothing is watching the disk — which is what purgeAbandoned() is for;
+ * see its docblock. `.resumable` is a reserved name: no public method accepts a
+ * path under it, so one user cannot read or overwrite another's in-flight chunks
+ * by naming them.
  */
-final class LocalStorageAdapter implements StoragePort, RangeReadableStorage
+final class LocalStorageAdapter implements StoragePort, RangeReadableStorage, ResumableStorage
 {
+    /** Directory (under the root) holding in-flight chunk data. Reserved. */
+    public const RESUMABLE_DIR = '.resumable';
+
+    /** Slack, in seconds, before purgeAbandoned() treats a part file as dead — see there. */
+    private const PURGE_GRACE = 60;
+
     private readonly string $root;
+
+    private readonly ?UploadSessions $sessions;
 
     /**
      * @param int $maxGetBytes 0 falls back to a 16 MiB safety cap — get() must
@@ -36,6 +58,13 @@ final class LocalStorageAdapter implements StoragePort, RangeReadableStorage
      * @param int $maxPutBytes 0 = unlimited (backward-compatible default). Set
      *                         to bound store()/storeStream() against filling
      *                         the disk from attacker-influenced upload sizes.
+     *                         Also bounds a resumable upload's total.
+     * @param ?CachePort $cache Where resumable-upload sessions live. null leaves
+     *                         the ResumableStorage methods throwing — there is
+     *                         nowhere to keep a session, and a per-process array
+     *                         would lose it on the next request.
+     * @param int $uploadTtl   Seconds an upload session survives without a chunk.
+     * @param ?ClockPort $clock Time source for the part-file ages; null = the system clock.
      */
     public function __construct(
         string $root,
@@ -43,9 +72,13 @@ final class LocalStorageAdapter implements StoragePort, RangeReadableStorage
         private readonly string $urlSecret = '',
         private readonly int $maxGetBytes = 16 * 1024 * 1024,
         private readonly int $maxPutBytes = 0,
+        ?CachePort $cache = null,
+        private readonly int $uploadTtl = 86400,
+        private readonly ?ClockPort $clock = null,
     ) {
         $resolved = rtrim($root, '/\\');
         $this->root = $resolved === '' ? '/' : $resolved;
+        $this->sessions = $cache === null ? null : new UploadSessions($cache, $uploadTtl, 'storage.upload.local');
     }
 
     public function store(string $contents, string $filename, string $path = '', string $visibility = 'private'): string
@@ -237,6 +270,254 @@ final class LocalStorageAdapter implements StoragePort, RangeReadableStorage
         }
 
         return $handle;
+    }
+
+    // ── Resumable uploads ────────────────────────────────────────────────────
+
+    public function createUpload(string $filename, string $path = '', ?int $totalSize = null, string $visibility = 'private'): string
+    {
+        $sessions = $this->sessions();
+
+        if ($totalSize !== null && $totalSize < 0) {
+            throw new \InvalidArgumentException('Storage: the declared upload size must not be negative.');
+        }
+        if (trim($filename, '/\\') === '') {
+            throw new \InvalidArgumentException('Storage: an upload needs a filename.');
+        }
+        if ($totalSize !== null && $this->maxPutBytes > 0 && $totalSize > $this->maxPutBytes) {
+            throw new \RuntimeException(sprintf(
+                'Storage: the declared upload size of %d bytes is over the %d-byte limit.',
+                $totalSize,
+                $this->maxPutBytes,
+            ));
+        }
+
+        // Resolved NOW so a traversal or symlink escape is refused before a single
+        // chunk is accepted, and again at completion (a link can appear between).
+        $relative = $this->join($path, $filename);
+        $this->absolute($relative);
+
+        $id = $sessions->create([
+            'v'          => 1,
+            'key'        => $this->normalise($relative),
+            'visibility' => $visibility === 'public' ? 'public' : 'private',
+            'total'      => $totalSize,
+            'received'   => 0,
+        ]);
+
+        try {
+            $dir = $this->root . '/' . self::RESUMABLE_DIR;
+            if (!is_dir($dir) && !mkdir($dir, 0750, true) && !is_dir($dir)) {
+                throw new \RuntimeException('Storage: unable to create the resumable-upload directory.');
+            }
+            $handle = fopen($this->partFile($id), 'xb');
+            if ($handle === false) {
+                throw new \RuntimeException('Storage: unable to open a part file for the upload.');
+            }
+            fclose($handle);
+            @chmod($this->partFile($id), 0600);
+            $this->stamp($this->partFile($id));
+        } catch (\Throwable $e) {
+            $sessions->forget($id);
+            @unlink($this->partFile($id));
+            throw $e;
+        }
+
+        return $id;
+    }
+
+    public function appendChunk(string $uploadId, int $offset, string $chunk): int
+    {
+        $sessions = $this->sessions();
+
+        return $sessions->exclusive($uploadId, function () use ($sessions, $uploadId, $offset, $chunk): int {
+            $state = $this->liveSession($uploadId);
+            $part  = $this->partFile($uploadId);
+
+            if (!UploadSessions::admit($state, $offset, \strlen($chunk), $this->maxPutBytes)) {
+                // A replay: nothing to write, but the client is clearly alive.
+                $this->stamp($part);
+                $sessions->save($uploadId, $state);
+
+                return $state['received'];
+            }
+
+            // The part file, not the cache, is what a chunk is written INTO — and
+            // a crash between the write and the cache update leaves the file longer
+            // than the session says. Writing at `received` and truncating to the
+            // new end makes that harmless: the leftover bytes are overwritten.
+            $handle = @fopen($part, 'r+b');
+            if ($handle === false) {
+                $sessions->forget($uploadId);
+                throw new \RuntimeException('Storage: unknown or expired upload.');
+            }
+            try {
+                flock($handle, LOCK_EX);
+                if (fseek($handle, $state['received']) !== 0) {
+                    throw new \RuntimeException('Storage: unable to position the part file.');
+                }
+                $written = fwrite($handle, $chunk);
+                $end     = $state['received'] + \strlen($chunk);
+                if ($written !== \strlen($chunk) || !ftruncate($handle, $end)) {
+                    throw new \RuntimeException('Storage: failed to write the chunk (disk full?).');
+                }
+                fflush($handle);
+                if (function_exists('fsync')) {
+                    @fsync($handle);
+                }
+                flock($handle, LOCK_UN);
+            } finally {
+                fclose($handle);
+            }
+
+            $this->stamp($part);
+            $state['received'] = $end;
+            $sessions->save($uploadId, $state);
+
+            return $end;
+        });
+    }
+
+    public function uploadedBytes(string $uploadId): int
+    {
+        $this->sessions();
+
+        return $this->liveSession($uploadId)['received'];
+    }
+
+    public function completeUpload(string $uploadId): string
+    {
+        $sessions = $this->sessions();
+
+        return $sessions->exclusive($uploadId, function () use ($sessions, $uploadId): string {
+            $state = $this->liveSession($uploadId);
+            $part  = $this->partFile($uploadId);
+
+            if ($state['total'] !== null && $state['received'] !== $state['total']) {
+                throw new \InvalidArgumentException(sprintf(
+                    'Storage: the upload has %d of its declared %d bytes; send the rest before completing it.',
+                    $state['received'],
+                    $state['total'],
+                ));
+            }
+
+            clearstatcache(true, $part);
+            if (@filesize($part) !== $state['received']) {
+                throw new \RuntimeException('Storage: the part file does not match the received byte count.');
+            }
+
+            $absolute = $this->absolute($state['key']);
+            $dir      = dirname($absolute);
+            if (!is_dir($dir) && !mkdir($dir, 0750, true) && !is_dir($dir)) {
+                throw new \RuntimeException("Storage: unable to create directory [{$dir}].");
+            }
+            if (!rename($part, $absolute)) {
+                throw new \RuntimeException("Storage: unable to publish [{$state['key']}].");
+            }
+
+            $this->applyVisibility($absolute, $state['visibility'], $state['key']);
+            $sessions->forget($uploadId);
+
+            return $state['key'];
+        });
+    }
+
+    public function abortUpload(string $uploadId): void
+    {
+        $sessions = $this->sessions();
+
+        if (!UploadSessions::isValidId($uploadId)) {
+            return;
+        }
+        @unlink($this->partFile($uploadId));
+        $sessions->forget($uploadId);
+    }
+
+    /**
+     * Delete the chunk data of every upload that has gone quiet for longer than
+     * the session TTL. Returns how many part files were removed — or, with
+     * $dryRun, how many WOULD be, deleting nothing.
+     *
+     * THIS IS WHAT MAKES "ABANDONED UPLOADS EXPIRE" TRUE ON DISK. The cache entry
+     * lapses by itself, but the part file is just a file: nothing deletes it when
+     * the entry does, so without this sweep every abandoned upload leaks up to its
+     * full size forever. Run it from cron (`storage:uploads:purge`).
+     *
+     * It is keyed on the part file's modification time, which every accepted chunk
+     * (and every replay) sets from the same clock the session TTL uses, so a file
+     * old enough to be purged belongs to a session that has already expired — a
+     * live upload is never touched. The small grace covers a cache host whose
+     * clock runs a little ahead of this one.
+     *
+     * It never reads the session store: the cache having lost the entry is the
+     * situation being cleaned up, not a precondition.
+     */
+    public function purgeAbandoned(bool $dryRun = false): int
+    {
+        $dir = $this->root . '/' . self::RESUMABLE_DIR;
+        if (!is_dir($dir)) {
+            return 0;
+        }
+
+        $cutoff  = $this->now() - $this->uploadTtl - self::PURGE_GRACE;
+        $removed = 0;
+
+        foreach (glob($dir . '/*.part') ?: [] as $file) {
+            clearstatcache(true, $file);
+            $mtime = @filemtime($file);
+            if ($mtime !== false && $mtime <= $cutoff && ($dryRun || @unlink($file))) {
+                $removed++;
+            }
+        }
+
+        return $removed;
+    }
+
+    private function sessions(): UploadSessions
+    {
+        return $this->sessions
+            ?? throw new \RuntimeException('Storage: resumable uploads need a CachePort to keep their sessions in.');
+    }
+
+    /**
+     * The session for an id, or an "unknown or expired" failure — which also
+     * deletes the id's part file, since a session that has lapsed has no further
+     * use for its bytes.
+     *
+     * @return array{v: int, key: string, visibility: string, total: ?int, received: int}
+     */
+    private function liveSession(string $uploadId): array
+    {
+        try {
+            /** @var array{v: int, key: string, visibility: string, total: ?int, received: int} */
+            return $this->sessions()->load($uploadId);
+        } catch (\RuntimeException $e) {
+            if (UploadSessions::isValidId($uploadId)) {
+                @unlink($this->partFile($uploadId));
+            }
+            throw $e;
+        }
+    }
+
+    /** The part file of a VALIDATED id. Never built from caller text other than that hex id. */
+    private function partFile(string $uploadId): string
+    {
+        if (!UploadSessions::isValidId($uploadId)) {
+            throw new \RuntimeException('Storage: unknown or expired upload.');
+        }
+
+        return $this->root . '/' . self::RESUMABLE_DIR . '/' . $uploadId . '.part';
+    }
+
+    /** Set a part file's mtime from the injected clock, so ages are measured on one clock. */
+    private function stamp(string $file): void
+    {
+        @touch($file, $this->now());
+    }
+
+    private function now(): int
+    {
+        return $this->clock?->timestamp() ?? time();
     }
 
     public function temporaryUrl(string $path, int $expiresInSeconds = 3600): string
@@ -446,6 +727,13 @@ final class LocalStorageAdapter implements StoragePort, RangeReadableStorage
             }
             $segments[] = $segment;
         }
+
+        // The resumable-upload directory is internal. Reserved case-insensitively:
+        // on a case-insensitive filesystem ".Resumable" is the same directory.
+        if ($segments !== [] && strtolower($segments[0]) === self::RESUMABLE_DIR) {
+            throw new \RuntimeException('Storage: the [' . self::RESUMABLE_DIR . '] directory is reserved.');
+        }
+
         return implode('/', $segments);
     }
 }

@@ -55,6 +55,59 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Resumable Uploads
+    |--------------------------------------------------------------------------
+    | ttl  seconds an upload session survives WITHOUT receiving a chunk. Each
+    |      accepted chunk restarts it, so an upload that is progressing is never
+    |      cut off; one that goes quiet for this long expires. Sessions live in
+    |      the CachePort. The chunk data itself is released by
+    |      `storage:uploads:purge` (and, on S3, a bucket lifecycle rule).
+    */
+    'uploads' => [
+        'ttl' => (static function (): int {
+            $v = (int) (env('STORAGE_UPLOAD_TTL') ?: 0);
+            return $v > 0 ? $v : 86400;
+        })(),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Encryption At Rest
+    |--------------------------------------------------------------------------
+    | OFF by default, and applies to the ONE bucket (or local root) configured
+    | above. A project with several buckets wraps the ones it wants itself with
+    | EncryptingStorage.
+    |
+    | enabled          encrypt every object on write through the EncryptionPort.
+    |                  Needs an EncryptionPort (declare crypto.services); with
+    |                  none, the storage fails to build rather than falling back
+    |                  to plaintext.
+    | key_version      a LABEL recorded in each object saying which key it was
+    |                  written under. The port owns the key; change this label
+    |                  whenever the key is rotated, or `storage:rekey` cannot
+    |                  tell old objects from new.
+    | plaintext_reads  serve objects that have no envelope (written before
+    |                  encryption was on). Off = fail closed. Turn it on only
+    |                  while moving an existing bucket across, run
+    |                  `storage:rekey --commit`, then turn it off again.
+    */
+    'encryption' => [
+        'enabled'         => (static function (): bool {
+            $v = env('STORAGE_ENCRYPT');
+            return $v !== null && $v !== '' && filter_var($v, FILTER_VALIDATE_BOOL);
+        })(),
+        'key_version'     => (static function (): string {
+            $v = trim((string) (env('STORAGE_ENCRYPT_KEY_VERSION') ?? ''));
+            return $v === '' ? '1' : $v;
+        })(),
+        'plaintext_reads' => (static function (): bool {
+            $v = env('STORAGE_ENCRYPT_PLAINTEXT_READS');
+            return $v !== null && $v !== '' && filter_var($v, FILTER_VALIDATE_BOOL);
+        })(),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Local Disk Driver
     |--------------------------------------------------------------------------
     | root       directory blobs are written under (required to enable). A RELATIVE
